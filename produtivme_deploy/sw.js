@@ -35,7 +35,7 @@ importScripts('https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.sw.js');
 /* ─────────────────────────────────────────────────────────────────
    VERSÃO E CACHES
 ───────────────────────────────────────────────────────────────── */
-const SW_VERSION    = '4.0.0';
+const SW_VERSION    = '4.1.0';
 const CACHE_STATIC  = `pm-static-v${SW_VERSION}`;
 const CACHE_DYNAMIC = `pm-dynamic-v${SW_VERSION}`;
 
@@ -181,6 +181,31 @@ async function notifyClientToProcessQueue() {
   }
   // Se não há aba aberta, a fila será processada no próximo app.init()
 }
+
+/* ═══════════════════════════════════════════════════════════════
+   NOTIFICATIONCLICK — toque numa notificação do app (alarmes e lembretes)
+   Antes não existia: tocar numa notificação mostrada pela página não fazia nada.
+   Só trata notificações marcadas com data.pm18 — as do OneSignal continuam
+   sendo tratadas pelo próprio SDK (importado acima).
+═══════════════════════════════════════════════════════════════ */
+self.addEventListener('notificationclick', (event) => {
+  const data = event.notification && event.notification.data;
+  if (!data || !data.pm18) return;
+  event.notification.close();
+  const alvo = new URL(data.url || '/', self.location.origin).href;
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((lista) => {
+      for (const c of lista) {
+        if ('focus' in c) {
+          c.postMessage({ type: 'NOTIF_CLICK', taskId: data.taskId || null });
+          return c.focus();
+        }
+      }
+      // App fechado: abre; a página não recebe a mensagem, mas já abre na tela inicial
+      return self.clients.openWindow ? self.clients.openWindow(alvo) : undefined;
+    })
+  );
+});
 
 /* ═══════════════════════════════════════════════════════════════
    MESSAGE — comunicação bidirecional com a página
