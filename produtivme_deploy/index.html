@@ -1904,7 +1904,11 @@ nav{position:fixed;left:0;right:0;bottom:0;background:var(--surface2);border-top
     <hr style="margin:.75rem 0;border-color:var(--border)">
     <div style="font-family:var(--font-display);font-weight:700;font-size:.85rem;color:var(--text-2);margin-bottom:.75rem">🔔 Notificações</div>
     <div id="notif-status" style="font-size:.8rem;color:var(--text-3);margin-bottom:.65rem"></div>
-    <button id="btn-ativar-notif" class="btn btn-primary btn-block" style="margin-bottom:.75rem"><i class="fas fa-bell"></i> Ativar Notificações</button>
+    <button id="btn-ativar-notif" class="btn btn-primary btn-block" style="margin-bottom:.5rem"><i class="fas fa-bell"></i> Ativar Notificações</button>
+    <button id="btn-testar-notif" class="btn btn-ghost btn-block" style="margin-bottom:.75rem"><i class="fas fa-paper-plane"></i> Testar notificação e som</button>
+    <div style="font-size:.78rem;color:var(--text-3);font-weight:600;margin:.25rem 0 .1rem">Lembretes</div>
+    <div id="notif-prefs" style="margin-bottom:.5rem"></div>
+    <div style="font-size:.72rem;color:var(--text-3);margin-bottom:.75rem;line-height:1.4">Os avisos funcionam com o app aberto (ou em segundo plano). Com o app fechado, o celular pode não disparar alarmes.</div>
     <hr style="margin:.75rem 0;border-color:var(--border)">
     <div style="font-family:var(--font-display);font-weight:700;font-size:.85rem;color:var(--text-2);margin-bottom:.75rem">📱 Instalar App</div>
     <button id="btn-instalar-app" class="btn btn-ghost btn-block" style="margin-bottom:.25rem"><i class="fas fa-download"></i> Adicionar à tela inicial</button>
@@ -4537,8 +4541,10 @@ _isSyncing: false,
     this._savingTask=true;
     const btn=q('task-modal-save');
     if(btn) btn.disabled=true;
+    const _temAlarme=!!(q('task-alarm')?.value) && !!q('task-title').value.trim();
     try{
       this._doSaveTask();
+      if(_temAlarme) garantirNotifParaAlarme(); // pedido de permissão precisa nascer de um toque do usuário
     } finally {
       this._savingTask=false;
       if(btn) btn.disabled=false;
@@ -5818,15 +5824,21 @@ function saveNotifConfig(c){ localStorage.setItem(NOTIF_KEY, JSON.stringify(c));
 
 function atualizarStatusNotif(){
   const el=q('notif-status'); if(!el) return;
-  const cfg=loadNotifConfig();
+  const btn=q('btn-ativar-notif');
+  // Em alguns navegadores (ex.: iPhone fora do app instalado) "Notification" nem existe — acessar direto dava erro
+  if(!('Notification' in window)){
+    const ios=/iPad|iPhone|iPod/.test(navigator.userAgent);
+    el.innerHTML='<span style="color:var(--danger)">❌ Este navegador não oferece notificações.'+(ios?' No iPhone, instale o app na tela inicial (Compartilhar → Adicionar à Tela de Início) e abra por lá.':'')+'</span>';
+    if(btn) btn.style.display='none';
+    return;
+  }
   if(Notification.permission==='granted'){
     el.innerHTML='<span style="color:var(--green)">✅ Notificações ativas</span>';
-    const btn=q('btn-ativar-notif');
     if(btn){btn.innerHTML='<i class="fas fa-bell"></i> Notificações Ativas';btn.style.opacity='.6';btn.disabled=true;}
   }else if(Notification.permission==='denied'){
     el.innerHTML='<span style="color:var(--danger)">❌ Bloqueadas — permita nas configurações do navegador.</span>';
   }else{
-    el.innerHTML='<span style="color:var(--text-3)">Clique em "Ativar Notificações".</span>';
+    el.innerHTML='<span style="color:var(--text-3)">Toque em "Ativar Notificações".</span>';
   }
 }
 
@@ -5836,6 +5848,7 @@ q('btn-settings').addEventListener('click',()=>{
   if(q('settings-email')) q('settings-email').value=user?.email||'(local)';
   q('settings-modal').classList.add('active');
   atualizarStatusNotif();
+  carregarPrefsNotif();
 });
 
 q('btn-save-settings').addEventListener('click',()=>{
@@ -5863,83 +5876,240 @@ q('btn-logout').addEventListener('click',async()=>{
 
 
 /* ══════════════════════════════════════
-   NOTIFICAÇÕES
+   NOTIFICAÇÕES E ALARMES
+   Tudo roda no navegador/PWA com o app aberto (inclusive em segundo plano enquanto o
+   sistema mantiver a página viva). Com o app fechado, só push de servidor (OneSignal) chega.
 ══════════════════════════════════════ */
+const NOTIF_FIRED_KEY = 'pm18_notif_fired_v1'; // { 'YYYY-MM-DD': { chave: timestamp } } — o que já foi avisado, por dia
+const NOTIF_TIPOS = [
+  // chave, rótulo, horário (null = fixo/derivado), campo de horário editável
+  {k:'manha',    ico:'☀️', nome:'Bom dia (resumo das tarefas)',     hora:'08:00', campo:'manha'},
+  {k:'tarde',    ico:'🌅', nome:'Boa tarde (tarefas pendentes)',    hora:'14:00', campo:'tarde'},
+  {k:'financas', ico:'💰', nome:'Registrar finanças do dia',        hora:'20:00'},
+  {k:'streak',   ico:'🔥', nome:'Sequência em risco',               hora:'20:30'},
+  {k:'checkin',  ico:'📝', nome:'Registrar o humor do dia',         hora:'21:00'},
+  {k:'metas',    ico:'🎯', nome:'Metas perto do prazo',             hora:'09:00'},
+  {k:'resumo',   ico:'📊', nome:'Resumo da semana (domingo)',       hora:'19:00'},
+  {k:'parabens', ico:'🎉', nome:'Parabéns ao concluir tudo',        hora:null},
+];
+const NOTIF_ANTECEDENCIAS = [0,5,10,15,30];
+const NOTIF_JANELA_ALARME = 60;   // min: depois disso o alarme perdido não é mais avisado
+const NOTIF_JANELA_LEMBRETE = 180; // min: lembretes diários ainda valem se o app abrir até 3h depois
+
+function _plNotif(n, sing, plur){ return n+' '+(n===1?sing:plur); }
+function _minDe(hhmm){ const m=/^(\d{1,2}):(\d{2})/.exec(String(hhmm||'')); if(!m) return null; const h=+m[1], mi=+m[2]; return (h>23||mi>59)?null:h*60+mi; }
+function _notifOn(cfg,k){ return !(cfg.on && cfg.on[k]===false); }
+function _horaCfg(cfg,t){ return (t.campo && _minDe(cfg[t.campo])!==null) ? cfg[t.campo] : t.hora; }
+function _diasAte(fim,hoje){ const a=/^(\d{4})-(\d{2})-(\d{2})/.exec(fim||''), b=/^(\d{4})-(\d{2})-(\d{2})/.exec(hoje||''); if(!a||!b) return null; return Math.round((Date.UTC(+a[1],+a[2]-1,+a[3])-Date.UTC(+b[1],+b[2]-1,+b[3]))/86400000); }
+
+/* ── Registro do que já foi avisado (persiste; evita repetir ao recarregar e vale entre abas) ── */
+function _firedLoad(){ try{ return JSON.parse(localStorage.getItem(NOTIF_FIRED_KEY)||'{}')||{}; }catch(e){ return {}; } }
+const _LEGADO_FIRED = {manha:'ultimaManha', tarde:'ultimaTarde', financas:'ultimoFinLembrete', parabens:'ultimoParabens'};
+function _jaAvisou(chave,hoje,cfg){
+  const f=_firedLoad();
+  if(f[hoje] && f[hoje][chave]) return true;
+  const leg=_LEGADO_FIRED[chave]; return !!(leg && cfg && cfg[leg]===hoje); // compatível com o registro antigo
+}
+function _marcarAvisado(chave,hoje){
+  const f=_firedLoad(); (f[hoje]=f[hoje]||{})[chave]=Date.now();
+  Object.keys(f).sort().slice(0,-3).forEach(d=>delete f[d]); // guarda só os 3 dias mais recentes
+  try{ localStorage.setItem(NOTIF_FIRED_KEY,JSON.stringify(f)); }catch(e){}
+}
+
+/* ── Som ── (um único AudioContext reaproveitado e "destravado" no 1º toque; antes criava um novo a cada alarme, ficava bloqueado pelo navegador e vazava) */
+let _audioCtx=null;
+function _getAudioCtx(){
+  try{ if(!_audioCtx){ const C=window.AudioContext||window.webkitAudioContext; if(!C) return null; _audioCtx=new C(); } return _audioCtx; }catch(e){ return null; }
+}
+function _destravarAudio(){ const c=_getAudioCtx(); if(c && c.state==='suspended'){ try{ c.resume().catch(()=>{}); }catch(e){} } }
+['pointerdown','keydown','touchstart'].forEach(ev=>document.addEventListener(ev,_destravarAudio,{passive:true}));
 function tocarAlarme(){
-  try{
-    const ctx=new(window.AudioContext||window.webkitAudioContext)();
-    function nota(freq,t0,dur){ const o=ctx.createOscillator(),g=ctx.createGain(); o.connect(g);g.connect(ctx.destination);o.frequency.value=freq;o.type='sine';g.gain.setValueAtTime(0,ctx.currentTime+t0);g.gain.linearRampToValueAtTime(0.5,ctx.currentTime+t0+0.05);g.gain.linearRampToValueAtTime(0,ctx.currentTime+t0+dur);o.start(ctx.currentTime+t0);o.stop(ctx.currentTime+t0+dur+0.1); }
-    nota(880,0,.18);nota(988,.22,.18);nota(1174,.44,.35);nota(880,.9,.18);nota(988,1.12,.18);nota(1174,1.34,.35);
-  }catch(e){}
-}
-
-function dispararNotificacao(titulo, corpo, comSom){
-  if (Notification.permission !== 'granted') return;
-
-  const opts = {
-    body: corpo,
-    vibrate: [300,100,300],
-    tag: 'pm18-' + Date.now()
+  const ctx=_getAudioCtx(); if(!ctx) return;
+  const tocar=()=>{
+    try{
+      function nota(freq,t0,dur){ const o=ctx.createOscillator(),g=ctx.createGain(); o.connect(g);g.connect(ctx.destination);o.frequency.value=freq;o.type='sine';g.gain.setValueAtTime(0,ctx.currentTime+t0);g.gain.linearRampToValueAtTime(0.5,ctx.currentTime+t0+0.05);g.gain.linearRampToValueAtTime(0,ctx.currentTime+t0+dur);o.start(ctx.currentTime+t0);o.stop(ctx.currentTime+t0+dur+0.1); }
+      nota(880,0,.18);nota(988,.22,.18);nota(1174,.44,.35);nota(880,.9,.18);nota(988,1.12,.18);nota(1174,1.34,.35);
+    }catch(e){}
   };
-
-  // Usa o SW quando disponível (funciona com app em background)
-  navigator.serviceWorker?.ready
-    .then(reg => reg.showNotification(titulo, opts))
-    .catch(() => { try { new Notification(titulo, opts); } catch(e){ console.error('[Notif] Falha ao mostrar notificação:',e); } });
-
-  if (comSom) setTimeout(tocarAlarme, 300);
+  if(ctx.state==='suspended'){ try{ ctx.resume().then(tocar,()=>{}); }catch(e){} } else tocar();
 }
 
+/* ── Exibição ── */
+const _notifSuportada=()=>('Notification' in window);
+const _notifPermitida=()=>_notifSuportada() && Notification.permission==='granted';
+
+async function _mostrarNotifSistema(titulo,opts){
+  try{
+    if('serviceWorker' in navigator){
+      // .ready nunca resolve se o SW não registrou — o limite evita travar a notificação para sempre
+      const reg=await Promise.race([navigator.serviceWorker.ready, new Promise(r=>setTimeout(()=>r(null),2500))]);
+      if(reg && reg.showNotification){ await reg.showNotification(titulo,opts); return true; }
+    }
+  }catch(e){ console.warn('[Notif] showNotification falhou, tentando fallback:',e); }
+  try{ const n=new Notification(titulo,{body:opts.body,tag:opts.tag,icon:opts.icon,data:opts.data}); n.onclick=()=>{ try{ window.focus(); n.close(); }catch(e){} }; return true; }
+  catch(e){ console.error('[Notif] Falha ao mostrar notificação:',e); return false; }
+}
+
+// extra: { tag, taskId, alarme } — alarme=true mostra também o aviso dentro do app (com a aba visível)
+function dispararNotificacao(titulo, corpo, comSom, extra){
+  extra=extra||{};
+  const icon=document.querySelector('link[rel="apple-touch-icon"]')?.getAttribute('href')||undefined;
+  const opts={ body:corpo, vibrate:[300,100,300], tag:extra.tag||('pm18-'+Date.now()), renotify:true, icon, badge:icon,
+               data:{pm18:true,url:'/',taskId:extra.taskId||null} };
+  const permitida=_notifPermitida();
+  if(permitida) _mostrarNotifSistema(titulo,opts);
+  // Alarme de tarefa (e o teste): aviso também dentro do app, com ou sem permissão — o alarme nunca fica silencioso
+  const visivel=document.visibilityState!=='hidden';
+  if(visivel && extra.alarme){
+    showToast(titulo+' — '+corpo,'default',12000, extra.taskId ? ()=>{ try{ app.openTaskDetail(extra.taskId); }catch(e){} } : null);
+  }
+  if(comSom) setTimeout(tocarAlarme,300);
+}
+
+/* ── Verificação periódica ── */
 function checarNotificacoes(){
-  if(Notification.permission!=='granted') return;
-  const cfg=loadNotifConfig(), agora=new Date();
-  const hhmm=String(agora.getHours()).padStart(2,'0')+':'+String(agora.getMinutes()).padStart(2,'0');
-  const hoje=todayKey();
-  const tarefas=((app.state?.data?.routines)||{})[hoje]||[];
-  const total=tarefas.length, done=tarefas.filter(t=>t.done).length;
-  if(hhmm===(cfg.manha||'08:00')&&cfg.ultimaManha!==hoje){
-    dispararNotificacao('☀️ Bom dia, hora de produzir!',total===0?'Adicione suas tarefas! 🎯':'Você tem '+total+' tarefa'+(total>1?'s':'')+' hoje. Bora! 💪',true);
-    cfg.ultimaManha=hoje; saveNotifConfig(cfg);
+  if(!window.app || !app.state || !app.state.data) return; // dados ainda não carregaram
+  const cfg=loadNotifConfig(), agora=new Date(), hoje=todayKey();
+  const nowMin=agora.getHours()*60+agora.getMinutes();
+  // Mesma lista que o usuário vê: inclui recorrentes (que ficam guardadas em outro dia) e exclui agendadas/bloqueadas
+  const efetivas=(typeof getTodayEffectiveTasks==='function')?getTodayEffectiveTasks(app):(((app.state.data.routines)||{})[hoje]||[]);
+  const acionaveis=efetivas.filter(t=>!(t.__recurring && t.__matchesToday===false));
+  const total=acionaveis.length, done=acionaveis.filter(t=>t.done).length, pend=total-done;
+
+  const aviso=(chave,titulo,corpo,som,extra)=>{ _marcarAvisado(chave,hoje); dispararNotificacao(titulo,corpo,som,extra); };
+  // Dispara se já passou do horário (mas dentro da janela) e ainda não avisou hoje — não depende de o timer cair exatamente no minuto
+  const devido=(chave,hhmm,janela)=>{ const m=_minDe(hhmm); return m!==null && nowMin>=m && nowMin-m<=janela && !_jaAvisou(chave,hoje,cfg); };
+  const tipo=k=>NOTIF_TIPOS.find(t=>t.k===k);
+
+  if(_notifOn(cfg,'manha') && devido('manha',_horaCfg(cfg,tipo('manha')),NOTIF_JANELA_LEMBRETE)){
+    aviso('manha','☀️ Bom dia, hora de produzir!', total===0?'Adicione suas tarefas! 🎯':'Você tem '+_plNotif(total,'tarefa','tarefas')+' hoje. Bora! 💪', true);
   }
-  if(hhmm===(cfg.tarde||'14:00')&&cfg.ultimaTarde!==hoje){
-    if(total>0&&done===total) dispararNotificacao('🏆 Dia concluído!','Você zerou todas as tarefas! 🎉',true);
-    else if(total-done>0) dispararNotificacao('🌅 Boa tarde!','Ainda há '+(total-done)+' tarefa'+(total-done>1?'s':'')+' pendentes 💪',true);
-    cfg.ultimaTarde=hoje; saveNotifConfig(cfg);
+  if(_notifOn(cfg,'tarde') && devido('tarde',_horaCfg(cfg,tipo('tarde')),NOTIF_JANELA_LEMBRETE)){
+    if(total>0 && done===total) aviso('tarde','🏆 Dia concluído!','Você zerou todas as tarefas! 🎉',true);
+    else if(pend>0) aviso('tarde','🌅 Boa tarde!','Ainda há '+_plNotif(pend,'tarefa pendente','tarefas pendentes')+' 💪',true);
+    else _marcarAvisado('tarde',hoje);
   }
-  tarefas.forEach(t=>{
-    if(!t.alarmTime||t.done) return;
-    if(hhmm===t.alarmTime){
-      const k='al_'+t.id+'_'+hoje;
-      if(!localStorage.getItem(k)){ dispararNotificacao('🔔 Lembrete','▶ "'+t.title+'" — está na hora!',true); localStorage.setItem(k,'1'); setTimeout(()=>localStorage.removeItem(k),7200000); }
+
+  /* Alarmes das tarefas */
+  const antec=NOTIF_ANTECEDENCIAS.includes(Number(cfg.antecedencia))?Number(cfg.antecedencia):0;
+  acionaveis.forEach(t=>{
+    if(t.done) return;
+    const alvo=_minDe(t.alarmTime); if(alvo===null) return;
+    const hora=String(t.alarmTime).slice(0,5), kPre='pre_'+t.id, kAl='al_'+t.id;
+    if(antec>0 && nowMin>=alvo-antec && nowMin<alvo && !_jaAvisou(kPre,hoje,cfg) && !_jaAvisou(kAl,hoje,cfg)){
+      aviso(kPre,'⏳ Já já!','"'+t.title+'" começa em '+_plNotif(alvo-nowMin,'minuto','minutos')+' ('+hora+').',true,{tag:'pm18-'+kPre,taskId:t.id,alarme:true});
+    }
+    if(nowMin>=alvo && nowMin-alvo<=NOTIF_JANELA_ALARME && !_jaAvisou(kAl,hoje,cfg)){
+      const atraso=nowMin-alvo;
+      aviso(kAl,'🔔 Lembrete', atraso>=2 ? '"'+t.title+'" estava marcada para '+hora+'.' : '▶ "'+t.title+'" — está na hora!', true, {tag:'pm18-'+kAl,taskId:t.id,alarme:true});
     }
   });
-  // Lembrete financeiro (às 20h se nenhuma transação hoje)
-  if(hhmm==='20:00'&&cfg.ultimoFinLembrete!==hoje){
-    if(getTodayTrans().length===0) dispararNotificacao('💰 Lembre-se das finanças!','Registre suas movimentações de hoje no produtiv.me',false);
-    cfg.ultimoFinLembrete=hoje; saveNotifConfig(cfg);
+
+  if(_notifOn(cfg,'financas') && devido('financas',tipo('financas').hora,120)){
+    if(getTodayTrans().length===0) aviso('financas','💰 Lembre-se das finanças!','Registre suas movimentações de hoje no produtiv.me',false);
+    else _marcarAvisado('financas',hoje);
+  }
+
+  // NOVO: sequência em risco — a sequência só conta dias com TODAS as tarefas concluídas
+  if(_notifOn(cfg,'streak') && devido('streak',tipo('streak').hora,NOTIF_JANELA_LEMBRETE)){
+    const seq=(typeof app.computeStreak==='function')?app.computeStreak():0;
+    if(seq>0 && !(total>0 && done===total)){
+      aviso('streak','🔥 Sua sequência está em risco!',
+        'Você tem '+_plNotif(seq,'dia seguido','dias seguidos')+'. '+(total===0?'Adicione e conclua uma tarefa hoje para não perder! 💪':'Falta'+(pend===1?' 1 tarefa':'m '+pend+' tarefas')+' hoje para não perder! 💪'),true);
+    } else _marcarAvisado('streak',hoje);
+  }
+
+  // NOVO: humor do dia
+  if(_notifOn(cfg,'checkin') && devido('checkin',tipo('checkin').hora,120)){
+    let ci={}; try{ ci=(typeof loadCheckin==='function')?loadCheckin():{}; }catch(e){}
+    if(ci.lastDay!==hoje) aviso('checkin','📝 Como foi seu dia?','Registre seu humor de hoje no produtiv.me 😊',false);
+    else _marcarAvisado('checkin',hoje);
+  }
+
+  // NOVO: metas com prazo nos próximos 3 dias (ou vencendo hoje)
+  if(_notifOn(cfg,'metas') && devido('metas',tipo('metas').hora,240)){
+    const perto=(app.state.data.goals||[]).filter(g=>g && g.end && (g.progress||0)<100 && !g.completedAt)
+      .map(g=>({g,d:_diasAte(g.end,hoje)})).filter(x=>x.d!==null && x.d>=0 && x.d<=3).sort((a,b)=>a.d-b.d);
+    if(perto.length){
+      const quando=d=>d===0?'vence hoje':d===1?'vence amanhã':'vence em '+d+' dias', p=perto[0];
+      aviso('metas', perto.length===1?'🎯 Meta perto do prazo':'🎯 '+perto.length+' metas perto do prazo',
+        '"'+p.g.title+'" '+quando(p.d)+' ('+Math.round(p.g.progress||0)+'% concluída)'+(perto.length>1?' e mais '+(perto.length-1)+'.':'.'),false);
+    } else _marcarAvisado('metas',hoje);
+  }
+
+  // NOVO: resumo semanal (domingo)
+  if(_notifOn(cfg,'resumo') && agora.getDay()===0 && devido('resumo',tipo('resumo').hora,240)){
+    const w=(typeof getWeekTasks==='function')?getWeekTasks(0):{total:0,done:0};
+    if(w.total>0){
+      const pct=Math.round(w.done/w.total*100);
+      aviso('resumo','📊 Resumo da semana', w.done+' de '+_plNotif(w.total,'tarefa concluída','tarefas concluídas')+' ('+pct+'%). '+(pct>=80?'Semana incrível! 🏆':pct>=50?'Bom ritmo! Vamos melhorar na próxima. 💪':'Nova semana, novo começo! 🚀'),false);
+    } else _marcarAvisado('resumo',hoje);
   }
 }
 
 window._verificarParabens = function(){
-  if(Notification.permission!=='granted') return;
   const cfg=loadNotifConfig(), hoje=todayKey();
-  const tarefas=((app.state?.data?.routines)||{})[hoje]||[];
-  if(tarefas.length>0&&tarefas.every(t=>t.done)&&cfg.ultimoParabens!==hoje){
-    setTimeout(()=>dispararNotificacao('🎉 PARABÉNS!','Você concluiu TODAS as '+tarefas.length+' tarefas! Incrível! 🏆',true),1200);
-    cfg.ultimoParabens=hoje; saveNotifConfig(cfg);
+  if(!_notifOn(cfg,'parabens') || _jaAvisou('parabens',hoje,cfg)) return;
+  const efetivas=(typeof getTodayEffectiveTasks==='function')?getTodayEffectiveTasks(app):(((app.state?.data?.routines)||{})[hoje]||[]);
+  const tarefas=efetivas.filter(t=>!(t.__recurring && t.__matchesToday===false));
+  if(tarefas.length>0 && tarefas.every(t=>t.done)){
+    _marcarAvisado('parabens',hoje);
+    const n=tarefas.length;
+    setTimeout(()=>dispararNotificacao('🎉 PARABÉNS!', n===1?'Você concluiu a tarefa de hoje! Incrível! 🏆':'Você concluiu TODAS as '+n+' tarefas! Incrível! 🏆', true),1200);
   }
 };
 
+/* ── Permissão: sempre a partir de um toque do usuário (navegadores móveis ignoram o pedido automático) ── */
+async function garantirNotifParaAlarme(){
+  try{
+    if(!_notifSuportada()){ showToast('⏰ Alarme salvo. Neste navegador ele só toca com o app aberto. No iPhone, instale o app na tela inicial.','default',6500); return; }
+    if(Notification.permission==='default'){
+      const p=await Notification.requestPermission(); atualizarStatusNotif();
+      if(p!=='granted') showToast('⏰ Alarme salvo, mas sem permissão de notificação ele só avisa com o app aberto.','default',6500);
+    }else if(Notification.permission==='denied'){
+      showToast('⏰ Alarme salvo, mas as notificações estão bloqueadas — ele só avisa com o app aberto.','default',6500);
+    }
+  }catch(e){ console.warn('[Notif] permissão:',e); }
+}
+
 q('btn-ativar-notif').addEventListener('click',async()=>{
-  if(!('Notification' in window)){showToast('Navegador não suporta notificações','error');return;}
+  if(!_notifSuportada()){ showToast('Este navegador não suporta notificações','error'); return; }
   const perm=await Notification.requestPermission();
   if(perm==='granted'){
     saveNotifConfig(loadNotifConfig()); atualizarStatusNotif(); showToast('Notificações ativadas! 🔔','success');
   }else{ showToast('Bloqueado! Permita nas configurações do navegador','error',5000); atualizarStatusNotif(); }
 });
 
-setInterval(checarNotificacoes, 60000);
-(async()=>{ if('Notification' in window && Notification.permission==='default') setTimeout(async()=>{ await Notification.requestPermission(); atualizarStatusNotif(); },3000); })();
+q('btn-testar-notif')?.addEventListener('click',async()=>{
+  if(_notifSuportada() && Notification.permission==='default'){ try{ await Notification.requestPermission(); atualizarStatusNotif(); }catch(e){} }
+  _destravarAudio();
+  dispararNotificacao('🔔 Teste do produtiv.me','Se você está vendo e ouvindo isto, as notificações e o alarme estão funcionando! ✅',true,{tag:'pm18-teste',alarme:true});
+  if(!_notifPermitida()) showToast('Sem permissão de notificação: o aviso aparece só dentro do app.','default',5000);
+});
+
+/* ── Preferências (tela de Configurações) ── */
+function carregarPrefsNotif(){
+  const box=q('notif-prefs'); if(!box) return;
+  const cfg=loadNotifConfig();
+  const linhas=NOTIF_TIPOS.map(t=>{
+    const on=_notifOn(cfg,t.k), hora=t.campo?`<input type="time" data-notif-hora="${t.campo}" value="${esc(_horaCfg(cfg,t))}" style="width:auto;padding:.3rem .5rem;font-size:.8rem">`:(t.hora?`<span style="font-size:.74rem;color:var(--text-3)">${t.hora}</span>`:'');
+    return `<label style="display:flex;align-items:center;gap:.55rem;padding:.4rem 0;font-size:.85rem;cursor:pointer"><input type="checkbox" data-notif-on="${t.k}" ${on?'checked':''}><span style="flex:1">${t.ico} ${t.nome}</span>${hora}</label>`;
+  }).join('');
+  const ant=NOTIF_ANTECEDENCIAS.includes(Number(cfg.antecedencia))?Number(cfg.antecedencia):0;
+  box.innerHTML=linhas+`<div style="display:flex;align-items:center;gap:.55rem;padding:.55rem 0 .2rem;font-size:.85rem"><span style="flex:1">⏰ Avisar antes do alarme da tarefa</span><select id="notif-antecedencia" style="width:auto;padding:.3rem .5rem;font-size:.8rem">${NOTIF_ANTECEDENCIAS.map(m=>`<option value="${m}" ${m===ant?'selected':''}>${m===0?'No horário':m+' min antes'}</option>`).join('')}</select></div>`;
+}
+q('notif-prefs')?.addEventListener('change',e=>{
+  const cfg=loadNotifConfig(), el=e.target;
+  if(el.dataset.notifOn){ cfg.on=cfg.on||{}; cfg.on[el.dataset.notifOn]=el.checked; }
+  else if(el.dataset.notifHora){ if(_minDe(el.value)===null) return; cfg[el.dataset.notifHora]=el.value; const dia=todayKey(), f=_firedLoad(); if(f[dia]) { delete f[dia][el.dataset.notifHora]; try{ localStorage.setItem(NOTIF_FIRED_KEY,JSON.stringify(f)); }catch(x){} } delete cfg[el.dataset.notifHora==='manha'?'ultimaManha':'ultimaTarde']; }
+  else if(el.id==='notif-antecedencia'){ cfg.antecedencia=Number(el.value)||0; }
+  saveNotifConfig(cfg);
+});
+
+// A cada 15 s (antes: 60 s com igualdade exata de minuto, que pulava minutos) e sempre que o app volta ao primeiro plano
+setInterval(checarNotificacoes, 15000);
+['visibilitychange','focus','pageshow','online'].forEach(ev=>(ev==='visibilitychange'?document:window).addEventListener(ev,()=>{ if(!document.hidden) checarNotificacoes(); }));
+setTimeout(checarNotificacoes, 4000);
 
 /* ── PWA ── */
 let _installPrompt = null;
@@ -6227,6 +6397,10 @@ const RealtimeManager = (() => {
       navigator.serviceWorker.addEventListener('message', (event) => {
         if (event.data?.type === 'PROCESS_OFFLINE_QUEUE') {
           app.processOfflineQueue?.();
+        }
+        // Toque numa notificação de alarme (o SW foca a janela e avisa a página): abre a tarefa
+        if (event.data?.type === 'NOTIF_CLICK' && event.data.taskId) {
+          try{ app.openTaskDetail(event.data.taskId); }catch(e){}
         }
       });
     } catch(e) {
@@ -11001,9 +11175,7 @@ function checkCapsulasProntas(){
     if(_capsulaDiasRestantes(cap)<=0){
       cap.notified=true; changed=true;
       showToast('🎉 Sua Cápsula do Tempo está pronta para ser aberta!','success');
-      if(window.Notification && Notification.permission==='granted'){
-        try{ new Notification('Produtiv.me', {body:'Sua Cápsula do Tempo está pronta para ser aberta! ⏳'}); }catch(e){}
-      }
+      dispararNotificacao('Produtiv.me','Sua Cápsula do Tempo está pronta para ser aberta! ⏳',false);
     }
   });
   if(changed) saveCapsulas(list);
